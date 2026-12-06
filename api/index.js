@@ -1,11 +1,11 @@
-const { addonBuilder, getRouter } = require("stremio-addon-sdk");
+const AdmZip = require("adm-zip");
 
 const SUBDL_API_KEY = (process.env.SUBDL_API_KEY || "").trim();
 const LANGUAGES = (process.env.SUB_LANGUAGES || "eng").trim().toLowerCase();
 
 const manifest = {
   id: "com.sxizor.smartsync.subtitles",
-  version: "1.0.0",
+  version: "1.0.1",
   name: "SXIZOR Smart Sync Subtitles",
   description: "Ranks subtitles by exact video hash and release-group match for frame-accurate sync",
   resources: ["subtitles"],
@@ -13,8 +13,6 @@ const manifest = {
   idPrefixes: ["tt"],
   catalogs: []
 };
-
-const builder = new addonBuilder(manifest);
 
 const LANG_MAP = {
   eng: { iso2: "en", label: "English" },
@@ -76,15 +74,15 @@ function scoreReleaseMatch(streamFilename, subReleaseName, isHashMatch) {
   return Math.max(5, Math.min(99, score));
 }
 
-async function fetchOpenSubtitles(type, id, extra) {
+async function fetchOpenSubtitles(type, id, extra, baseUrl) {
   const results = [];
-  const params = new URLSearchParams();
-  if (extra?.videoHash) params.set("videoHash", extra.videoHash);
-  if (extra?.videoSize) params.set("videoSize", String(extra.videoSize));
-  if (extra?.filename) params.set("filename", extra.filename);
+  const extraParts = [];
+  if (extra?.videoHash) extraParts.push(`videoHash=${encodeURIComponent(extra.videoHash)}`);
+  if (extra?.videoSize) extraParts.push(`videoSize=${encodeURIComponent(extra.videoSize)}`);
+  if (extra?.filename) extraParts.push(`filename=${encodeURIComponent(extra.filename)}`);
 
-  const queryStr = params.toString() ? `?${params.toString()}` : "";
-  const url = `https://opensubtitles-v3.strem.io/subtitles/${type}/${encodeURIComponent(id)}${queryStr}.json`;
+  const extraSegment = extraParts.length ? `/${extraParts.join("&")}` : "";
+  const url = `https://opensubtitles-v3.strem.io/subtitles/${type}/${encodeURIComponent(id)}${extraSegment}.json`;
 
   try {
     const res = await fetch(url);
@@ -106,7 +104,7 @@ async function fetchOpenSubtitles(type, id, extra) {
       results.push({
         id: `sxizor-os-${sub.id || i}`,
         lang: sub.lang,
-        url: sub.url,
+        url: `${baseUrl}/sub.srt?u=${encodeURIComponent(sub.url)}`,
         score,
         badge: isHashMatch ? "HASH SYNC" : `${score}% SYNC`,
         release: releaseName || "OpenSubtitles"
@@ -117,7 +115,7 @@ async function fetchOpenSubtitles(type, id, extra) {
   return results;
 }
 
-async function fetchSubDL(type, id, extra) {
+async function fetchSubDL(type, id, extra, baseUrl) {
   const results = [];
   if (!SUBDL_API_KEY) return results;
 
@@ -155,12 +153,12 @@ async function fetchSubDL(type, id, extra) {
         "eng";
       const releaseName = sub.release_name || sub.name || "";
       const score = scoreReleaseMatch(extra?.filename, releaseName, false);
-      const zipUrl = sub.url.startsWith("http") ? sub.url : `https://dl.subdl.com${sub.url}`;
+      const rawUrl = sub.url.startsWith("http") ? sub.url : `https://dl.subdl.com${sub.url}`;
 
       results.push({
         id: `sxizor-subdl-${i}-${sub.sd_id || i}`,
         lang: lang3,
-        url: zipUrl,
+        url: `${baseUrl}/sub.srt?u=${encodeURIComponent(rawUrl)}`,
         score,
         badge: `${score}% SYNC`,
         release: releaseName || "SubDL"
@@ -171,32 +169,105 @@ async function fetchSubDL(type, id, extra) {
   return results;
 }
 
-builder.defineSubtitlesHandler(async ({ type, id, extra }) => {
-  const [osSubs, subdlSubs] = await Promise.all([
-    fetchOpenSubtitles(type, id, extra || {}),
-    fetchSubDL(type, id, extra || {})
-  ]);
-
-  const combined = [...osSubs, ...subdlSubs].sort((a, b) => b.score - a.score);
-
-  const subtitles = combined.slice(0, 15).map((item, idx) => ({
-    id: item.id,
-    lang: item.lang,
-    url: item.url,
-    label: `SXIZOR #${idx + 1} [${item.badge}] ${item.release.slice(0, 42)}`
-  }));
-
-  return { subtitles };
-});
-
-const addonRouter = getRouter(builder.getInterface());
-
-module.exports = (req, res) => {
+module.exports = async (req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Headers", "*");
-  addonRouter(req, res, () => {
-    res.statusCode = 404;
-    res.end("Not Found");
-  });
+
+  const host = req.headers["x-forwarded-host"] || req.headers.host;
+  const proto = req.headers["x-forwarded-proto"] || "https";
+  const baseUrl = `${proto}://${host}`;
+  const reqUrl = new URL(req.url, baseUrl);
+
+  if (reqUrl.pathname === "/manifest.json") {
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.statusCode = 200;
+    return res.end(JSON.stringify(manifest));
+  }
+
+  if (reqUrl.pathname === "/sub.srt") {
+    const targetUrl = reqUrl.searchParams.get("u");
+    if (!targetUrl) {
+      res.statusCode = 400;
+      return res.end("Missing URL");
+    }
+
+    try {
+      const subRes = await fetch(targetUrl, {
+        headers: { "User-Agent": "Mozilla/5.0 (compatible; StremioAddon/1.0)" }
+      });
+      if (!subRes.ok) {
+        res.statusCode = 502;
+        return res.end("Upstream error");
+      }
+
+      const buf = Buffer.from(await subRes.arrayBuffer());
+      let subtitleText = "";
+
+      if (buf.length >= 2 && buf[0] === 0x50 && buf[1] === 0x4b) {
+        const zip = new AdmZip(buf);
+        const entry = zip
+          .getEntries()
+          .find((e) => !e.isDirectory && /\.(srt|vtt)$/i.test(e.entryName));
+        if (!entry) {
+          res.statusCode = 404;
+          return res.end("No SRT/VTT inside zip");
+        }
+        subtitleText = entry.getData().toString("utf8");
+      } else {
+        subtitleText = buf.toString("utf8");
+      }
+
+      const cleanText = subtitleText.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+      res.setHeader("Content-Type", "application/x-subrip; charset=utf-8");
+      res.statusCode = 200;
+      return res.end(cleanText);
+    } catch {
+      res.statusCode = 500;
+      return res.end("Subtitle fetch failed");
+    }
+  }
+
+  if (reqUrl.pathname.startsWith("/subtitles/")) {
+    try {
+      const cleanPath = reqUrl.pathname.replace(/^\/subtitles\//, "").replace(/\.json$/, "");
+      const parts = cleanPath.split("/");
+      const type = parts[0];
+      const id = decodeURIComponent(parts[1] || "");
+
+      const extra = {};
+      if (parts[2]) {
+        for (const pair of parts[2].split("&")) {
+          const [k, v] = pair.split("=");
+          if (k && v) extra[decodeURIComponent(k)] = decodeURIComponent(v);
+        }
+      }
+      for (const [k, v] of reqUrl.searchParams.entries()) {
+        extra[k] = v;
+      }
+
+      const [osSubs, subdlSubs] = await Promise.all([
+        fetchOpenSubtitles(type, id, extra, baseUrl),
+        fetchSubDL(type, id, extra, baseUrl)
+      ]);
+
+      const combined = [...osSubs, ...subdlSubs].sort((a, b) => b.score - a.score);
+      const subtitles = combined.slice(0, 15).map((item, idx) => ({
+        id: item.id,
+        lang: item.lang,
+        url: item.url,
+        label: `SXIZOR #${idx + 1} [${item.badge}] ${item.release.slice(0, 42)}`
+      }));
+
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.statusCode = 200;
+      return res.end(JSON.stringify({ subtitles }));
+    } catch {
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.statusCode = 200;
+      return res.end(JSON.stringify({ subtitles: [] }));
+    }
+  }
+
+  res.statusCode = 404;
+  res.end("Not Found");
 };
-    

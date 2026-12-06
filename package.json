@@ -1,0 +1,9 @@
+{
+  "name": "sxizor-smart-sync-subs",
+  "version": "1.0.0",
+  "description": "SXIZOR hash and release-group matched Stremio subtitle addon",
+  "main": "api/index.js",
+  "dependencies": {
+    "stremio-addon-sdk": "^1.6.10"
+  }
+}
